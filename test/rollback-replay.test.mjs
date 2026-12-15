@@ -49,6 +49,7 @@ import {
   MAX_SEQ_RANGE_EXPANSION,
 } from '../lib/rollback.js'
 import { createDshMarkerWriter } from '../lib/adapter/dsh-writer.js'
+import { createMarkerGuard } from '../lib/prewrite-guard.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Synthetic kernel-valid session log.
@@ -748,6 +749,42 @@ test('e2e: a running agent blocks the rollback (agent-busy)', async () => {
   )
 })
 
+test('e2e: queued agent work blocks the restore (agent-busy) with zero appends', async () => {
+  const session = makeSession()
+  const service = makeService(session, {
+    seam: { agentOf: () => ({ status: 'idle', inbox: { hasPending: true } }) },
+  })
+  const before = session.seq
+  const preview = service.previewContextAt(session.id, { versionId: 'rp-queued', cutSeq: 9 })
+  await assert.rejects(
+    service.executeCheckpoint({ token: preview.token, sessionId: session.id, scope: 'context' }),
+    (error) => error?.code === 'agent-busy',
+  )
+  assert.equal(session.seq, before)
+})
+
+test('e2e: a concurrent append during the restore await window is refused before landing', async () => {
+  const session = makeSession(buildV4Log(), 'restore-race-session')
+  const before = session.seq
+  let raced = false
+  const service = makeService(session, {
+    assertFresh: async (live) => {
+      if (!raced) {
+        raced = true
+        live.append('turn/start', { turn: 3 })
+      }
+    },
+  })
+  const preview = service.previewContextAt(session.id, { versionId: 'rp-race', cutSeq: 9 })
+  await assert.rejects(
+    service.executeCheckpoint({ token: preview.token, sessionId: session.id, scope: 'context' }),
+    (error) => error?.code === 'preview-expired',
+  )
+  assert.equal(session.seq, before + 1, 'only the concurrent append landed; no stale replay rows')
+  assert.doesNotThrow(() => assertHostV4Relationships(session.snapshotEvents()))
+  assert.doesNotThrow(() => foldOf(session.snapshotEvents()))
+})
+
 test('e2e: kernel rejects a malformed replay row ⇒ zero writes (fail-closed mid-batch)', async () => {
   const session = makeSession()
   const service = makeService(session)
@@ -1077,6 +1114,87 @@ test('writer: auto-triggered folds are hard-disabled with zero writes (autofold-
     (error) => error?.code === 'autofold-hard-disabled',
   )
   assert.equal(session.seq, seqBefore, 'zero writes on the autofold refusal')
+})
+
+test('marker guard: stale pair validation reports the retryable marker-pair-race code', async () => {
+  const session = makeSession()
+  const guard = createMarkerGuard({
+    log: () => {},
+    prewriterFactory: (input) => createPreWriter(input),
+    staleBaseGuard: {
+      assertFresh: async (live) => {
+        live.append('turn/start', { turn: 3 })
+      },
+    },
+  })
+  const auditSeq = session.seq
+  const auditData = {
+    shadowedRange: { start: 12, end: 13 },
+    shadowedSeqs: [12, 13],
+    shadowedTokenCount: 10,
+  }
+  await assert.rejects(
+    guard.validateMarkerAppend(
+      session,
+      {
+        type: 'user/message',
+        data: {
+          role: 'user', id: nextMsgId('stale'), content: [{ type: 'text', text: 'x' }],
+          source: { kind: 'model', ...MODEL },
+        },
+        surfaceOp: { op: 'replace', startSeq: 12, endSeq: 13 },
+        sourceEventSeqs: [auditSeq, 12, 13],
+      },
+      { phase: 'pair', audit: auditData, auditSeq },
+    ),
+    (error) => error?.code === 'marker-pair-race',
+  )
+})
+
+test('writer: pair validation retries after a concurrent append and lands a valid marker', async () => {
+  const session = makeSession(buildV4Log(), 'pair-race-session')
+  let freshCalls = 0
+  const guard = createMarkerGuard({
+    log: () => {},
+    prewriterFactory: (input) => createPreWriter(input),
+    staleBaseGuard: {
+      assertFresh: async (live) => {
+        freshCalls += 1
+        if (freshCalls === 2) live.append('turn/start', { turn: 3 })
+      },
+    },
+  })
+  const writer = createDshMarkerWriter({
+    validateMarker: guard.validateMarkerAppend,
+    meter: { estimateMessage: () => 5 },
+    deriveMessage: (event) => deriveEventMessage(event),
+    deriveContentText: () => '',
+    log: () => {},
+  })
+  const carrier = await writer.writeMarker(
+    session,
+    { start: 12, end: 13, shadowedSeqs: [12, 13] },
+    { op: 'recall', targetSeq: 12, explicitUserTarget: true },
+  )
+  const events = session.snapshotEvents()
+  assert.ok(freshCalls >= 3, 'guard was re-run against the moved tail')
+  assert.equal(carrier.type, 'user/message')
+  assert.match(String(carrier.data?.id ?? ''), /^retrace-recall-/)
+  assert.equal(events[carrier.seq - 1].type, 'compaction/prune')
+  assert.doesNotThrow(() => assertHostV4Relationships(events))
+  assert.doesNotThrow(() => foldOf(events))
+})
+
+test('writer: missing live surface view fails closed (span-drift) with zero writes', async () => {
+  const session = makeSession()
+  const writer = makeWriter()
+  const seqBefore = session.seq
+  Object.defineProperty(session, 'surface', { value: undefined, configurable: true })
+  await assert.rejects(
+    writer.writeMarker(session, { start: 12, end: 13, shadowedSeqs: [12, 13] }, { op: 'recall', targetSeq: 12 }),
+    (error) => error?.code === 'span-drift',
+  )
+  assert.equal(session.seq, seqBefore, 'zero writes when the live surface cannot be verified')
 })
 
 test('writer: reply rewrite opens a legal V4 turn/step and closes it after the reply', async () => {
