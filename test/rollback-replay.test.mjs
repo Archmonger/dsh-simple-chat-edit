@@ -39,7 +39,15 @@ import {
   createCheckpointRestore,
 } from '../lib/checkpoint-restore.js'
 import { boundaryTreeOf } from '../lib/boundary-tree.js'
-import { createTrueRestore, isReplaceCarrier, isNeutralizedEvent, scanZstdFrames } from '../lib/rollback.js'
+import {
+  createTrueRestore,
+  isReplaceCarrier,
+  isNeutralizedEvent,
+  scanZstdFrames,
+  expandSurfaceOpRange,
+  normalizeStorageSeqRanges,
+  MAX_SEQ_RANGE_EXPANSION,
+} from '../lib/rollback.js'
 import { createDshMarkerWriter } from '../lib/adapter/dsh-writer.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1045,6 +1053,157 @@ test('writer: auto-triggered folds are hard-disabled with zero writes (autofold-
     (error) => error?.code === 'autofold-hard-disabled',
   )
   assert.equal(session.seq, seqBefore, 'zero writes on the autofold refusal')
+})
+
+test('writer: reply rewrite opens a legal V4 turn/step and closes it after the reply', async () => {
+  const session = makeSession(buildV4Log(), 'reply-rewrite-closed')
+  const writer = makeWriter()
+  const written = await writer.writeReplyRewrite(
+    session,
+    { start: 12, end: 13, shadowedSeqs: [12, 13] },
+    {
+      op: 'reply-rewrite',
+      targetSeq: 12,
+      promptContent: [{ type: 'text', text: 'v4 second' }],
+      replyContent: [{ type: 'text', text: 'rewritten answer' }],
+      replyId: 'rewritten-reply-test',
+      turn: 2,
+      step: 1,
+    },
+  )
+  const events = session.snapshotEvents()
+  assert.equal(written.carrier.type, 'user/message')
+  assert.equal(written.reply.type, 'assistant/message')
+  assert.equal(written.reply.data.turn, 3, 'must open the next legal turn, not reuse the closed round')
+  assert.equal(written.reply.data.step, 1)
+  assert.equal(written.reply.data.message.id, 'rewritten-reply-test')
+  assert.deepEqual(
+    events.slice(written.carrier.seq - 1).map((event) => event.type),
+    ['compaction/prune', 'user/message', 'turn/start', 'step/start', 'assistant/message', 'step/end', 'turn/end'],
+  )
+  assert.doesNotThrow(() => assertHostV4Relationships(events), 'rewritten log must pass the host V4 relationships scanner')
+  assert.doesNotThrow(() => foldOf(events))
+  const nodes = nodesOf(events)
+  assert.ok(!nodes.includes(12) && !nodes.includes(13), 'old round is shadowed')
+  assert.ok(nodes.includes(written.carrier.seq) && nodes.includes(written.reply.seq), 'new prompt carrier + reply are on the surface')
+})
+
+test('writer: reply rewrite closes an already-open idle step legally', async () => {
+  const seed = buildV4Log().slice(0, 14) // assistant at seq 13, but no step/end or turn/end
+  const session = makeSession(seed, 'reply-rewrite-open')
+  const writer = makeWriter()
+  const written = await writer.writeReplyRewrite(
+    session,
+    { start: 12, end: 13, shadowedSeqs: [12, 13] },
+    {
+      op: 'reply-rewrite',
+      targetSeq: 12,
+      promptContent: [{ type: 'text', text: 'v4 second' }],
+      replyContent: [{ type: 'text', text: 'rewritten in open step' }],
+      replyId: 'rewritten-reply-open',
+      turn: 2,
+      step: 1,
+    },
+  )
+  const events = session.snapshotEvents()
+  const tail = events.slice(written.carrier.seq)
+  assert.deepEqual(
+    tail.map((event) => event.type),
+    ['user/message', 'assistant/message', 'step/end', 'turn/end'],
+    'an open legal step is reused and then closed; no duplicate turn/start or step/start',
+  )
+  assert.equal(written.reply.data.turn, 2)
+  assert.equal(written.reply.data.step, 1)
+  assert.doesNotThrow(() => assertHostV4Relationships(events))
+  assert.doesNotThrow(() => foldOf(events))
+})
+
+test('writer: reply rewrite preserves an incomplete step with pending tools instead of force-closing it', async () => {
+  const seed = [
+    ...buildV4Log(),
+    turnStart(16, 3),
+    stepStart(17, 3, 1),
+    userMsg(18, 'run a pending tool'),
+    assistantMsg(19, 3, 1, 'calling tool', [{ type: 'tool-call', id: 'pending-1', name: 'bash', arguments: TOOL_ARGS }]),
+    { seq: 20, time: T0 + 20, type: 'tool/call', data: { turn: 3, step: 1, callId: 'pending-1', name: 'bash', arguments: TOOL_ARGS } },
+  ]
+  const session = makeSession(seed, 'reply-rewrite-pending')
+  const writer = makeWriter()
+  const written = await writer.writeReplyRewrite(
+    session,
+    { start: 12, end: 13, shadowedSeqs: [12, 13] },
+    {
+      op: 'reply-rewrite',
+      targetSeq: 12,
+      promptContent: [{ type: 'text', text: 'v4 second' }],
+      replyContent: [{ type: 'text', text: 'rewritten while another turn is pending' }],
+      replyId: 'rewritten-reply-pending',
+      turn: 2,
+      step: 1,
+    },
+  )
+  const events = session.snapshotEvents()
+  assert.equal(events[events.length - 1].type, 'assistant/message')
+  assert.ok(!events.slice(written.carrier.seq).some((event) => event.type === 'step/end' || event.type === 'turn/end'),
+    'must not close a step that still has an unresolved tool call')
+  assert.doesNotThrow(() => assertHostV4Relationships(events))
+})
+
+test('writer: reply rewrite rejects tool-call blocks and invalid live lifecycles with zero writes', async () => {
+  const session = makeSession(buildV4Log(), 'reply-rewrite-reject')
+  const writer = makeWriter()
+  const seqBefore = session.seq
+  await assert.rejects(
+    writer.writeReplyRewrite(
+      session,
+      { start: 12, end: 13, shadowedSeqs: [12, 13] },
+      {
+        op: 'reply-rewrite',
+        targetSeq: 12,
+        promptContent: [{ type: 'text', text: 'v4 second' }],
+        replyContent: [{ type: 'tool-call', id: 'x', name: 'bash', arguments: TOOL_ARGS }],
+        replyId: 'bad-reply',
+        turn: 2,
+        step: 1,
+      },
+    ),
+    (error) => error?.code === 'bad-request',
+  )
+  assert.equal(session.seq, seqBefore, 'bad reply content must not append anything')
+  // A malformed live tail fails closed before the audit/carrier pair lands.
+  const bad = makeSession([...buildV4Log(), { seq: 16, time: T0 + 16, type: 'turn/end', data: { turn: 99, reason: { kind: 'end_turn' } } }], 'reply-lifecycle-bad')
+  const badBefore = bad.seq
+  await assert.rejects(
+    writer.writeReplyRewrite(
+      bad,
+      { start: 12, end: 13, shadowedSeqs: [12, 13] },
+      {
+        op: 'reply-rewrite',
+        targetSeq: 12,
+        promptContent: [{ type: 'text', text: 'v4 second' }],
+        replyContent: [{ type: 'text', text: 'nope' }],
+        replyId: 'bad-lifecycle',
+        turn: 2,
+        step: 1,
+      },
+    ),
+    (error) => error?.code === 'reply-lifecycle-invalid',
+  )
+  assert.equal(bad.seq, badBefore, 'invalid lifecycle must not write')
+})
+
+test('range expansion helpers: huge crafted ranges fail closed without allocating', () => {
+  assert.throws(
+    () => expandSurfaceOpRange({ op: 'replace', startSeq: 0, endSeq: MAX_SEQ_RANGE_EXPANSION + 10 }),
+    (error) => error?.code === 'range-too-large',
+  )
+  assert.deepEqual(expandSurfaceOpRange({ op: 'replace', start: 2, end: 4 }), [2, 3, 4])
+  assert.throws(
+    () => normalizeStorageSeqRanges([0, [1, MAX_SEQ_RANGE_EXPANSION + 10]]),
+    (error) => error?.code === 'range-too-large',
+    'over-cap sourceEventSeqs range fails closed',
+  )
+  assert.deepEqual(normalizeStorageSeqRanges([0, [2, 4], 6]), [0, 2, 3, 4, 6])
 })
 
 test('writer: happy path lands an adjacent audit+carrier pair that the kernel folds', async () => {
