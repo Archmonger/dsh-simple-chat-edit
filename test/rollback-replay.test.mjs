@@ -28,7 +28,7 @@ import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { zstdCompressSync, zstdDecompressSync, constants as zlibConstants } from 'node:zlib'
 import { randomUUID } from 'node:crypto'
-import { Session, foldSurface, deriveEventMessage } from '@deepseek-ai/dsh-session'
+import { Session, foldSurface, deriveEventMessage, buildForkSeed } from '@deepseek-ai/dsh-session'
 import { createPreWriter } from 'dsh-log-contract'
 import {
   surfaceEntriesOf,
@@ -203,15 +203,27 @@ function assertHostV4Relationships(events) {
     if (V4_STEP_EVENTS.has(type) && (turn === null || step === null || data.turn !== turn || data.step !== step)) {
       throw new Error(`${type} at ${seq} does not match an open turn and step`)
     }
-    if (type === 'compaction/prune') {
+    if (type === 'compaction/prune' || type === 'compaction/summary') {
       const range = data.shadowedRange
       const first = surface.indexOf(range?.start)
       const last = surface.indexOf(range?.end)
       if (first < 0 || last < first || !isDeepStrictEqual(surface.slice(first, last + 1), data.shadowedSeqs)) {
-        throw new Error(`compaction/prune at ${seq} shadowedSeqs do not name an exact current surface span`)
+        throw new Error(`${type} at ${seq} shadowedSeqs do not name an exact current surface span`)
       }
       if (protectedHead !== undefined && data.shadowedSeqs.includes(protectedHead)) {
-        throw new Error(`compaction/prune at ${seq} cannot shadow the protected system head`)
+        throw new Error(`${type} at ${seq} cannot shadow the protected system head`)
+      }
+    }
+    if (type === 'session/title' || type === 'session/title-llm-request') {
+      const refs = data.messageSeqs
+      if (!Array.isArray(refs)) throw new Error(`${type} at ${seq} messageSeqs is not an array`)
+      const seen = new Set()
+      for (const ref of refs) {
+        const source = events[ref]
+        if (!Number.isSafeInteger(ref) || ref < 0 || ref >= seq) throw new Error(`${type} at ${seq} cites invalid message seq ${String(ref)}`)
+        if (source?.type !== 'user/message' || source?.data?.source?.kind !== 'user') throw new Error(`${type} at ${seq} cites non-user message ${ref}`)
+        if (seen.has(ref)) throw new Error(`${type} at ${seq} repeats message seq ${ref}`)
+        seen.add(ref)
       }
     }
     if (V4_SURFACE_EVENTS.has(type)) {
@@ -290,6 +302,7 @@ function assertHostV4Relationships(events) {
           throw new Error(`tool/call at ${seq} does not match one advertised tool call`)
         }
         pending.started = true
+        pending.callSeq = seq
         break
       }
       case 'tool/result':
@@ -301,24 +314,35 @@ function assertHostV4Relationships(events) {
         {
           const pending = tools.get(data.message.toolCallId)
           if (!pending) throw new Error(`tool/result at ${seq} has no advertised tool lifecycle`)
+          const message = data.message
+          const error = data.error ?? {}
+          const repair = /^(interrupted|forked)-tool-result-(.+)-(0|[1-9]\d*)$/.exec(typeof message.id === 'string' ? message.id : '')
+          const block = Array.isArray(message.content) ? message.content[0] : undefined
           if (!pending.started) {
-            const message = data.message
-            const error = data.error ?? {}
-            const prefix = `interrupted-tool-result-${data.message.toolCallId}-`
-            const suffix = typeof message.id === 'string' ? message.id.slice(prefix.length) : ''
-            const block = Array.isArray(message.content) ? message.content[0] : undefined
-            const repaired = error.name === 'ToolNotStartedError'
+            const repaired = repair !== null
+              && repair[2] === data.message.toolCallId
+              && Number(repair[3]) === seq
+              && error.name === 'ToolNotStartedError'
               && error.code === 'TOOL_NOT_STARTED'
               && message.isError === true
               && event.sourceEventSeqs === undefined
-              && typeof message.id === 'string'
-              && message.id.startsWith(prefix)
-              && /^(0|[1-9]\d*)$/.test(suffix)
-              && Number.isSafeInteger(Number(suffix))
               && message.content.length === 1
               && block?.type === 'text'
-              && block.text === 'The tool call was interrupted before the Harness recorded it as started. Retry it if it is still needed.'
+              && ((repair[1] === 'interrupted' && block.text === 'The tool call was interrupted before the Harness recorded it as started. Retry it if it is still needed.')
+                || (repair[1] === 'forked' && block.text.startsWith('The history inherited by this branch has no record of this tool call starting.')))
             if (!repaired) throw new Error(`tool/result at ${seq} is not started and not a TOOL_NOT_STARTED repair`)
+          } else if (repair !== null) {
+            const validOutcome = repair[2] === data.message.toolCallId
+              && Number(repair[3]) === seq
+              && error.name === 'ToolOutcomeUnknownError'
+              && error.code === 'TOOL_OUTCOME_UNKNOWN'
+              && message.isError === true
+              && isDeepStrictEqual(event.sourceEventSeqs, [pending.callSeq])
+              && message.content.length === 1
+              && block?.type === 'text'
+              && ((repair[1] === 'interrupted' && block.text.startsWith('The tool call was interrupted after it was recorded,'))
+                || (repair[1] === 'forked' && block.text.startsWith('The history inherited by this branch records this tool call starting')))
+            if (!validOutcome) throw new Error(`tool/result at ${seq} synthetic outcome repair is malformed`)
           }
           tools.delete(data.message.toolCallId)
         }
@@ -1249,6 +1273,8 @@ test('carrier helpers: v3 and v0 replace shapes are carriers; appends and junk a
   assert.equal(isNeutralizedEvent({ type: 'retrace/marker', ignorable: true }), true)
   assert.equal(isNeutralizedEvent({ type: 'retrace/marker' }), false, 'must also lack surfaceOp/sourceEventSeqs')
   assert.equal(isNeutralizedEvent({ type: 'retrace/marker', ignorable: true, surfaceOp: 'append' }), false)
+  assert.equal(isReplaceCarrier({ type: 'assistant/message', surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 } }), false, 'legacy/non-user carriers are read-only')
+  assert.equal(isReplaceCarrier({ type: 'tool/result', surfaceOp: { op: 'replace', startSeq: 1, endSeq: 1 } }), false)
 })
 // ─────────────────────────────────────────────────────────────────────────────
 // 8. Stress — deep chains, wide nodes, randomized operation fuzz
@@ -1378,4 +1404,344 @@ test('stress: randomized append/rollback/marker fuzz keeps the log foldable and 
   // And the whole fuzzed log passes the real contract pre-write validation.
   const events = session.snapshotEvents()
   await assert.doesNotReject(validateReplayBatch(session, events, [], { prewriterFactory: (input) => createPreWriter(input) }))
+})
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 7. Forked sessions with inherited edit-history trees
+// ─────────────────────────────────────────────────────────────────────────────
+
+function makeForkSession(parentEvents, boundary, id) {
+  const seed = buildForkSeed(parentEvents, boundary)
+  const header = { version: 4, id, createdAt: T0, isSeeded: true, parentSession: 'fork-parent' }
+  return { seed, header, session: Session.create(id, seed, header, boundary + 1) }
+}
+
+function replyRewriteEvents() {
+  const session = makeSession(buildV4Log(), 'reply-rewrite-parent')
+  const writer = makeWriter()
+  return writer.writeReplyRewrite(
+    session,
+    { start: 12, end: 13, shadowedSeqs: [12, 13] },
+    {
+      op: 'reply-rewrite',
+      targetSeq: 12,
+      promptContent: [{ type: 'text', text: 'v4 second' }],
+      replyContent: [{ type: 'text', text: 'rewritten answer' }],
+      replyId: 'rewritten-reply-fork-test',
+      turn: 2,
+      step: 1,
+    },
+  ).then(() => session.snapshotEvents())
+}
+
+test('fork: whole-conversation child from nested marker tree stays V4 legal through edit + rollback', async () => {
+  const parent = [
+    ...buildV4Log(),
+    ...markerPair(16, 17, [12, 13]),
+    ...markerPair(18, 19, [17]),
+  ]
+  assert.doesNotThrow(() => assertHostV4Relationships(parent), 'parent marker tree is host-V4 legal')
+  const { seed, session } = makeForkSession(parent, 19, 'fork-whole-nested')
+  assert.equal(seed[20].type, 'session/end-seed')
+  assert.doesNotThrow(() => assertHostV4Relationships(seed), 'fork seed is host-V4 legal')
+  assert.equal(session.header.isSeeded, true)
+  assert.equal(session.inheritedEventCount, 20)
+
+  // Delete an inherited visible message in the child.
+  const writer = makeWriter()
+  const deleted = await writer.writeMarker(
+    session,
+    { start: 4, end: 4, shadowedSeqs: [4] },
+    { op: 'delete', targetSeq: 4 },
+  )
+  let events = session.snapshotEvents()
+  assert.equal(deleted.type, 'user/message')
+  assert.doesNotThrow(() => assertHostV4Relationships(events), 'child marker edit must keep the whole child V4 legal')
+  assert.ok(!nodesOf(events).includes(4), 'inherited user message 4 is shadowed')
+
+  // Roll back to an inherited readpoint before the marker tree (cut at turn-2 end).
+  const service = makeService(session)
+  const preview = service.previewContextAt(session.id, { versionId: 'fork-cut-15', cutSeq: 15 })
+  assert.equal(preview.changed, true)
+  await service.executeCheckpoint({ token: preview.token, sessionId: session.id, scope: 'context' })
+  events = session.snapshotEvents()
+  assert.doesNotThrow(() => assertHostV4Relationships(events), 'rollback in forked child must stay host-V4 legal')
+  assert.equal(keyOf(events), surfaceKeyOf(surfaceEntriesOf(buildV4Log().slice(0, 16), foldOf)), 'surface equals inherited cut-15 target')
+  assert.equal(events[20].type, 'session/end-seed', 'fork cut marker must survive later appends')
+  assert.equal(events[20].data.inherited, true)
+  assert.equal(session.inheritedEventCount, 20)
+  assert.equal(session.header.isSeeded, true)
+  await assert.doesNotReject(validateReplayBatch(session, events, [], { prewriterFactory: (input) => createPreWriter(input) }))
+})
+
+test('fork: individual-message cuts inside an open step stay V4 legal through child edit and rollback', async () => {
+  const parent = buildV4Log()
+  for (const [boundary, label] of [[12, 'open-step-user'], [13, 'open-step-assistant']]) {
+    const { seed, session } = makeForkSession(parent, boundary, `fork-open-${label}`)
+    assert.equal(seed[boundary + 1].type, 'session/end-seed')
+    assert.ok(seed.some((event) => event.type === 'turn/end' && event.data.reason?.kind === 'forked'), `${label}: open tail gets a forked turn closer`)
+    assert.doesNotThrow(() => assertHostV4Relationships(seed), `${label}: fork seed is host-V4 legal`)
+    const writer = makeWriter()
+    await writer.writeMarker(session, { start: 4, end: 4, shadowedSeqs: [4] }, { op: 'delete', targetSeq: 4 })
+    assert.doesNotThrow(() => assertHostV4Relationships(session.snapshotEvents()), `${label}: child edit stays V4 legal`)
+    const service = makeService(session)
+    const preview = service.previewContextAt(session.id, { versionId: `fork-${label}-cut-${boundary}`, cutSeq: boundary })
+    assert.equal(preview.changed, true)
+    await service.executeCheckpoint({ token: preview.token, sessionId: session.id, scope: 'context' })
+    const events = session.snapshotEvents()
+    assert.doesNotThrow(() => assertHostV4Relationships(events), `${label}: child rollback stays V4 legal`)
+    assert.equal(keyOf(events), surfaceKeyOf(surfaceEntriesOf(parent.slice(0, boundary + 1), foldOf)), `${label}: surface equals the inherited cut target`)
+    await assert.doesNotReject(validateReplayBatch(session, events, [], { prewriterFactory: (input) => createPreWriter(input) }))
+  }
+})
+
+test('fork: cutting between nested markers inherits only the prefix marker and remains restorable', async () => {
+  const parent = [
+    ...buildV4Log(),
+    ...markerPair(16, 17, [12, 13]),
+    ...markerPair(18, 19, [17]),
+  ]
+  const { seed, session } = makeForkSession(parent, 17, 'fork-between-markers')
+  assert.equal(seed[18].type, 'session/end-seed')
+  assert.ok(!seed.some((event) => event.seq === 18 && event.type === 'compaction/prune'), 'second marker audit is outside the cut')
+  assert.doesNotThrow(() => assertHostV4Relationships(seed))
+  const writer = makeWriter()
+  await writer.writeMarker(session, { start: 4, end: 4, shadowedSeqs: [4] }, { op: 'delete', targetSeq: 4 })
+  const service = makeService(session)
+  const preview = service.previewContextAt(session.id, { versionId: 'fork-marker-cut-15', cutSeq: 15 })
+  assert.equal(preview.changed, true)
+  await service.executeCheckpoint({ token: preview.token, sessionId: session.id, scope: 'context' })
+  const events = session.snapshotEvents()
+  assert.doesNotThrow(() => assertHostV4Relationships(events))
+  assert.equal(keyOf(events), surfaceKeyOf(surfaceEntriesOf(buildV4Log().slice(0, 16), foldOf)))
+})
+
+test('fork: rollback to the fork cut replays an inherited marker carrier legally', async () => {
+  const parent = [
+    ...buildV4Log(),
+    ...markerPair(16, 17, [12, 13]),
+    ...markerPair(18, 19, [17]),
+  ]
+  const { session } = makeForkSession(parent, 19, 'fork-cut-replay')
+  const writer = makeWriter()
+  await writer.writeMarker(session, { start: 4, end: 4, shadowedSeqs: [4] }, { op: 'delete', targetSeq: 4 })
+  const service = makeService(session)
+  const preview = service.previewContextAt(session.id, { versionId: 'fork-cut-20', cutSeq: 20 })
+  assert.equal(preview.changed, true)
+  await service.executeCheckpoint({ token: preview.token, sessionId: session.id, scope: 'context' })
+  const events = session.snapshotEvents()
+  assert.doesNotThrow(() => assertHostV4Relationships(events), 'replaying an inherited marker carrier must stay V4 legal')
+  assert.equal(keyOf(events), surfaceKeyOf(surfaceEntriesOf(parent.concat([]), foldOf)), 'surface equals the forked parent surface')
+  await assert.doesNotReject(validateReplayBatch(session, events, [], { prewriterFactory: (input) => createPreWriter(input) }))
+})
+
+test('fork: reply rewrite in a child opens new legal turns without disturbing the inherited cut', async () => {
+  const parent = [...buildV4Log(), ...markerPair(16, 17, [12, 13])]
+  const { session } = makeForkSession(parent, 17, 'fork-reply-rewrite')
+  const writer = makeWriter()
+  const before = session.seq
+  const written = await writer.writeReplyRewrite(
+    session,
+    { start: 4, end: 7, shadowedSeqs: [4, 5, 7] },
+    {
+      op: 'reply-rewrite',
+      targetSeq: 4,
+      promptContent: [{ type: 'text', text: 'forked first question' }],
+      replyContent: [{ type: 'text', text: 'forked rewritten answer' }],
+      replyId: 'fork-rewritten-reply',
+      turn: 1,
+      step: 1,
+    },
+  )
+  const events = session.snapshotEvents()
+  assert.notEqual(written.reply.seq, before)
+  assert.doesNotThrow(() => assertHostV4Relationships(events), 'reply rewrite after fork must stay V4 legal')
+  assert.equal(events[18].type, 'session/end-seed')
+  assert.equal(events[18].data.inherited, true)
+  assert.ok(events.some((event) => event.type === 'turn/start' && event.data.turn === 3))
+  await assert.doesNotReject(validateReplayBatch(session, events, [], { prewriterFactory: (input) => createPreWriter(input) }))
+})
+
+test('fork: mid-turn pending tool seed + child edit + rollback to pending-tool target stays V4 legal', async () => {
+  const parent = buildV4Log()
+  const { seed, session } = makeForkSession(parent, 5, 'fork-mid-not-started')
+  assert.equal(seed[6].type, 'session/end-seed')
+  assert.equal(seed[7].type, 'tool/result')
+  assert.ok(String(seed[7].data.message.id).startsWith('forked-tool-result-call-v4-'))
+  assert.doesNotThrow(() => assertHostV4Relationships(seed), 'mid-turn fork seed (not started) is host-V4 legal')
+
+  const writer = makeWriter()
+  await writer.writeMarker(session, { start: 4, end: 4, shadowedSeqs: [4] }, { op: 'delete', targetSeq: 4 })
+  assert.doesNotThrow(() => assertHostV4Relationships(session.snapshotEvents()))
+
+  const service = makeService(session)
+  const preview = service.previewContextAt(session.id, { versionId: 'fork-mid-cut-5', cutSeq: 5 })
+  assert.equal(preview.changed, true)
+  await service.executeCheckpoint({ token: preview.token, sessionId: session.id, scope: 'context' })
+  const events = session.snapshotEvents()
+  assert.doesNotThrow(() => assertHostV4Relationships(events), 'rollback to a mid-turn pending-tool cut must stay V4 legal')
+  assert.equal(keyOf(events), surfaceKeyOf(surfaceEntriesOf(parent.slice(0, 6), foldOf)))
+  assert.ok(events[7].type === 'tool/result' && String(events[7].data.message.id).startsWith('forked-tool-result-call-v4-7'))
+  await assert.doesNotReject(validateReplayBatch(session, events, [], { prewriterFactory: (input) => createPreWriter(input) }))
+})
+
+test('fork: mid-turn started tool seed yields TOOL_OUTCOME_UNKNOWN closer and rollback stays legal', async () => {
+  const parent = buildV4Log()
+  const { seed, session } = makeForkSession(parent, 6, 'fork-mid-started')
+  const closer = seed.find((event) => event.type === 'tool/result' && event.seq > 7)
+  assert.ok(closer, 'started mid-turn fork must contain a synthetic outcome result')
+  assert.equal(closer.data.error.code, 'TOOL_OUTCOME_UNKNOWN')
+  assert.deepEqual(closer.sourceEventSeqs, [6])
+  assert.doesNotThrow(() => assertHostV4Relationships(seed), 'mid-turn fork seed (started) is host-V4 legal')
+
+  const writer = makeWriter()
+  await writer.writeMarker(session, { start: 4, end: 4, shadowedSeqs: [4] }, { op: 'delete', targetSeq: 4 })
+  const service = makeService(session)
+  const preview = service.previewContextAt(session.id, { versionId: 'fork-mid-cut-6', cutSeq: 6 })
+  assert.equal(preview.changed, true)
+  await service.executeCheckpoint({ token: preview.token, sessionId: session.id, scope: 'context' })
+  const events = session.snapshotEvents()
+  assert.doesNotThrow(() => assertHostV4Relationships(events))
+  assert.equal(keyOf(events), surfaceKeyOf(surfaceEntriesOf(parent.slice(0, 7), foldOf)))
+  await assert.doesNotReject(validateReplayBatch(session, events, [], { prewriterFactory: (input) => createPreWriter(input) }))
+})
+
+test('fork: child of a reply-rewrite tree can delete and roll back over inherited rewritten turns', async () => {
+  const parent = await replyRewriteEvents()
+  const { seed, session } = makeForkSession(parent, parent.length - 1, 'fork-reply-rewrite-tree')
+  assert.doesNotThrow(() => assertHostV4Relationships(seed), 'reply-rewrite fork seed is V4 legal')
+  const writer = makeWriter()
+  const rewrittenCarrier = parent.find((event) => event.type === 'user/message' && String(event.data.id).startsWith('retrace-reply-rewrite-'))
+  assert.ok(rewrittenCarrier)
+  await writer.writeMarker(session, { start: rewrittenCarrier.seq, end: rewrittenCarrier.seq, shadowedSeqs: [rewrittenCarrier.seq] }, { op: 'delete', targetSeq: rewrittenCarrier.seq })
+  assert.doesNotThrow(() => assertHostV4Relationships(session.snapshotEvents()), 'child delete stays V4 legal')
+  const service = makeService(session)
+  const preview = service.previewContextAt(session.id, { versionId: 'fork-reply-rewrite-cut-15', cutSeq: 15 })
+  assert.equal(preview.changed, true)
+  await service.executeCheckpoint({ token: preview.token, sessionId: session.id, scope: 'context' })
+  const events = session.snapshotEvents()
+  assert.doesNotThrow(() => assertHostV4Relationships(events), 'child rollback to before reply rewrite stays V4 legal')
+  assert.equal(keyOf(events), surfaceKeyOf(surfaceEntriesOf(buildV4Log().slice(0, 16), foldOf)))
+  await assert.doesNotReject(validateReplayBatch(session, events, [], { prewriterFactory: (input) => createPreWriter(input) }))
+})
+
+test('fork: grandchild fork from an edited child keeps ancestor markers and stays stable', async () => {
+  const parent = [...buildV4Log(), ...markerPair(16, 17, [12, 13])]
+  const child = makeForkSession(parent, 17, 'fork-gen-child')
+  const childWriter = makeWriter()
+  await childWriter.writeMarker(child.session, { start: 4, end: 4, shadowedSeqs: [4] }, { op: 'delete', targetSeq: 4 })
+  const childEvents = child.session.snapshotEvents()
+  assert.doesNotThrow(() => assertHostV4Relationships(childEvents))
+  const grandchild = makeForkSession(childEvents, childEvents.length - 1, 'fork-gen-grandchild')
+  assert.doesNotThrow(() => assertHostV4Relationships(grandchild.seed), 'grandchild seed with copied ancestor marker is V4 legal')
+  assert.ok(grandchild.seed.filter((event) => event.type === 'session/end-seed' && event.data.inherited === true).length >= 2, 'both ancestor and new fork cuts are preserved')
+  const writer = makeWriter()
+  await writer.writeMarker(grandchild.session, { start: 5, end: 5, shadowedSeqs: [5] }, { op: 'delete', targetSeq: 5 })
+  const service = makeService(grandchild.session)
+  const preview = service.previewContextAt(grandchild.session.id, { versionId: 'grandchild-cut-15', cutSeq: 15 })
+  assert.equal(preview.changed, true)
+  await service.executeCheckpoint({ token: preview.token, sessionId: grandchild.session.id, scope: 'context' })
+  const events = grandchild.session.snapshotEvents()
+  assert.doesNotThrow(() => assertHostV4Relationships(events), 'grandchild rollback stays V4 legal')
+  assert.equal(keyOf(events), surfaceKeyOf(surfaceEntriesOf(buildV4Log().slice(0, 16), foldOf)))
+  await assert.doesNotReject(validateReplayBatch(grandchild.session, events, [], { prewriterFactory: (input) => createPreWriter(input) }))
+})
+
+test('trueRestore: inherited marker in a seeded fork child restores while preserving header and fork cut', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'surgery-fork-restore-'))
+  try {
+    const parent = [...buildV4Log(), ...markerPair(16, 17, [12, 13])]
+    const seed = buildForkSeed(parent, 17)
+    const header = {
+      type: 'session', version: 4, id: 'fork-child-restore', createdAt: T0,
+      isSeeded: true, delegationDepth: 0, parentSession: 'fork-parent',
+    }
+    const file = join(dir, 'session.v4.jsonl.zstd')
+    writeFileSync(file, buildZstdLog(seed, { header }))
+    const restore = createTrueRestore({ backupRoot: () => join(dir, 'backups') })
+    const outcome = await restore.restore({ file, carrierSeq: 17, dryRun: false })
+    assert.equal(outcome.ok, true)
+    const lines = zstdDecompressSync(readFileSync(file)).toString('utf8').split('\n').filter(Boolean)
+    assert.deepEqual(JSON.parse(lines[0]), header, 'seeded header must be byte-stable')
+    const events = lines.slice(1).map((line) => JSON.parse(line))
+    assert.equal(events.length, seed.length, 'event count must be unchanged')
+    assert.equal(events[18].type, 'session/end-seed')
+    assert.equal(events[18].data.inherited, true)
+    assert.equal(events[17].type, 'retrace/marker')
+    assert.doesNotThrow(() => assertHostV4Relationships(events), 'restored seeded fork log stays V4 legal')
+    assert.ok(nodesOf(events).includes(12) && nodesOf(events).includes(13))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('trueRestore: inherited reply-rewrite carrier in a fork is refused (target-not-restorable)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'surgery-fork-reply-'))
+  try {
+    const parent = await replyRewriteEvents()
+    const carrier = parent.find((event) => event.type === 'user/message' && String(event.data.id).startsWith('retrace-reply-rewrite-'))
+    assert.ok(carrier, 'reply-rewrite carrier exists')
+    const seed = buildForkSeed(parent, parent.length - 1)
+    const header = {
+      type: 'session', version: 4, id: 'fork-child-reply', createdAt: T0,
+      isSeeded: true, delegationDepth: 0, parentSession: 'fork-parent',
+    }
+    const file = join(dir, 'session.v4.jsonl.zstd')
+    writeFileSync(file, buildZstdLog(seed, { header }))
+    const restore = createTrueRestore({ backupRoot: () => join(dir, 'backups') })
+    await assert.rejects(
+      restore.restore({ file, carrierSeq: carrier.seq, dryRun: true }),
+      (error) => error?.code === 'target-not-restorable',
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('trueRestore: neutralization that would dangle a later compaction span is refused', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'surgery-span-'))
+  try {
+    const pair = markerPair(16, 17, [12, 13])
+    const events = [
+      ...buildV4Log(), ...pair,
+      {
+        seq: 18, time: T0 + 18, type: 'compaction/prune',
+        data: { shadowedRange: { start: 17, end: 17 }, shadowedSeqs: [17], shadowedTokenCount: 10 },
+      },
+    ]
+    const file = join(dir, 'session.v4.jsonl.zstd')
+    writeFileSync(file, buildZstdLog(events))
+    const restore = createTrueRestore({ backupRoot: () => join(dir, 'backups') })
+    await assert.rejects(
+      restore.restore({ file, carrierSeq: 17, dryRun: true }),
+      (error) => error?.code === 'restore-would-corrupt' && /compaction/.test(String(error.details?.reason ?? error.message)),
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('trueRestore: neutralization that would strand a title citation is refused', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'surgery-title-'))
+  try {
+    const pair = markerPair(16, 17, [12, 13])
+    pair[1].data.source = { kind: 'user' }
+    const events = [
+      ...buildV4Log(), ...pair,
+      {
+        seq: 18, time: T0 + 18, type: 'session/title',
+        data: { messageSeqs: [17], source: { kind: 'llm' } },
+      },
+    ]
+    const file = join(dir, 'session.v4.jsonl.zstd')
+    writeFileSync(file, buildZstdLog(events))
+    const restore = createTrueRestore({ backupRoot: () => join(dir, 'backups') })
+    await assert.rejects(
+      restore.restore({ file, carrierSeq: 17, dryRun: true }),
+      (error) => error?.code === 'restore-would-corrupt' && /session\/title/.test(String(error.details?.reason ?? error.message)),
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
