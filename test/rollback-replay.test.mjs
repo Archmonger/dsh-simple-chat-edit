@@ -25,7 +25,8 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { zstdCompressSync, constants as zlibConstants } from 'node:zlib'
+import { isDeepStrictEqual } from 'node:util'
+import { zstdCompressSync, zstdDecompressSync, constants as zlibConstants } from 'node:zlib'
 import { randomUUID } from 'node:crypto'
 import { Session, foldSurface, deriveEventMessage } from '@deepseek-ai/dsh-session'
 import { createPreWriter } from 'dsh-log-contract'
@@ -38,7 +39,7 @@ import {
   createCheckpointRestore,
 } from '../lib/checkpoint-restore.js'
 import { boundaryTreeOf } from '../lib/boundary-tree.js'
-import { createTrueRestore, isReplaceCarrier, isNeutralizedEvent } from '../lib/rollback.js'
+import { createTrueRestore, isReplaceCarrier, isNeutralizedEvent, scanZstdFrames } from '../lib/rollback.js'
 import { createDshMarkerWriter } from '../lib/adapter/dsh-writer.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -91,7 +92,8 @@ const assistantMsg = (seq, turn, step, text, extraBlocks = []) => ({
     message: { id: nextMsgId('a'), role: 'assistant', content: [{ type: 'text', text }, ...extraBlocks], source: { kind: 'model', ...MODEL } },
   },
 })
-const toolCall = (seq, callId) => ({ seq, time: T0 + seq, type: 'tool/call', data: { callId, name: 'bash', arguments: { command: 'echo ok' } } })
+const TOOL_ARGS = JSON.stringify({ command: 'echo ok' })
+const toolCall = (seq, callId) => ({ seq, time: T0 + seq, type: 'tool/call', data: { callId, name: 'bash', arguments: TOOL_ARGS } })
 const toolResult = (seq, turn, step, callId, text) => ({
   seq, time: T0 + seq, type: 'tool/result', surfaceOp: 'append',
   data: {
@@ -113,7 +115,7 @@ function buildLog() {
     // The assistant issues the tool call its result answers — contract W1
     // requires every wire tool message to have an unsatisfied assistant
     // tool-call ahead of it, and the kernel tracks tool-call blocks by `id`.
-    assistantMsg(5, 1, 1, 'hi there', [{ type: 'tool-call', id: 'call-1', name: 'bash', arguments: { command: 'echo ok' } }]),
+    assistantMsg(5, 1, 1, 'hi there', [{ type: 'tool-call', id: 'call-1', name: 'bash', arguments: TOOL_ARGS }]),
     toolCall(6, 'call-1'),
     toolResult(7, 1, 1, 'call-1', 'ok'),
     stepEnd(8, 1, 1),
@@ -122,6 +124,28 @@ function buildLog() {
     stepStart(11, 2, 1),
     userMsg(12, 'second question'),
     assistantMsg(13, 2, 1, 'second answer'),
+    stepEnd(14, 2, 1),
+    turnEnd(15, 2),
+  ]
+}
+
+/** A fixture that satisfies the real host V4 relationship state machine. */
+function buildV4Log() {
+  return [
+    turnStart(0, 1),
+    stepStart(1, 1, 1),
+    { ...sysHead(2), data: { ...sysHead(2).data, turn: 1, step: 1 } },
+    requestHeader(3),
+    userMsg(4, 'v4 hello'),
+    assistantMsg(5, 1, 1, 'v4 hi', [{ type: 'tool-call', id: 'call-v4', name: 'bash', arguments: TOOL_ARGS }]),
+    { seq: 6, time: T0 + 6, type: 'tool/call', data: { turn: 1, step: 1, callId: 'call-v4', name: 'bash', arguments: TOOL_ARGS } },
+    toolResult(7, 1, 1, 'call-v4', 'v4 ok'),
+    stepEnd(8, 1, 1),
+    turnEnd(9, 1),
+    turnStart(10, 2),
+    stepStart(11, 2, 1),
+    userMsg(12, 'v4 second'),
+    assistantMsg(13, 2, 1, 'v4 answer'),
     stepEnd(14, 2, 1),
     turnEnd(15, 2),
   ]
@@ -149,6 +173,153 @@ function makeService(session, extra = {}) {
 const foldOf = (events) => foldSurface(events)
 const nodesOf = (events) => foldSurface(events).nodes
 const keyOf = (events) => surfaceKeyOf(surfaceEntriesOf(events, foldOf))
+
+const V4_STEP_EVENTS = new Set(['system/message', 'developer/message', 'assistant/attempt'])
+const V4_SURFACE_EVENTS = new Set(['system/message', 'user/message', 'developer/message', 'assistant/message', 'tool/result'])
+
+/** Mirror the host V4 scanner's relationship state machine on a complete log. */
+function assertHostV4Relationships(events) {
+  let turn = null
+  let step = null
+  let nextTurn = 1
+  let nextStep = 1
+  let surface = []
+  let protectedHead
+  const tools = new Map()
+  for (const event of events) {
+    const { type, data, seq } = event
+    if (data === null || typeof data !== 'object') {
+      if (V4_STEP_EVENTS.has(type) || V4_SURFACE_EVENTS.has(type)) throw new Error(`${type} at ${seq} requires data`)
+      continue
+    }
+    if (V4_STEP_EVENTS.has(type) && (turn === null || step === null || data.turn !== turn || data.step !== step)) {
+      throw new Error(`${type} at ${seq} does not match an open turn and step`)
+    }
+    if (type === 'compaction/prune') {
+      const range = data.shadowedRange
+      const first = surface.indexOf(range?.start)
+      const last = surface.indexOf(range?.end)
+      if (first < 0 || last < first || !isDeepStrictEqual(surface.slice(first, last + 1), data.shadowedSeqs)) {
+        throw new Error(`compaction/prune at ${seq} shadowedSeqs do not name an exact current surface span`)
+      }
+      if (protectedHead !== undefined && data.shadowedSeqs.includes(protectedHead)) {
+        throw new Error(`compaction/prune at ${seq} cannot shadow the protected system head`)
+      }
+    }
+    if (V4_SURFACE_EVENTS.has(type)) {
+      if (type === 'system/message' && surface.length > 0 && protectedHead === undefined) {
+        throw new Error(`system/message at ${seq} requires a protected first surface head`)
+      }
+      if (event.surfaceOp === 'append') {
+        if (type === 'system/message' && surface.length === 0) protectedHead = seq
+        surface.push(seq)
+      } else {
+        const op = event.surfaceOp
+        if (!op || op.startSeq >= seq || op.endSeq >= seq) throw new Error(`${type} at ${seq} has an invalid surfaceOp`)
+        const first = surface.indexOf(op.startSeq)
+        const last = surface.indexOf(op.endSeq)
+        if (first < 0 || last < first) throw new Error(`${type} at ${seq} replacement range is not on the current surface`)
+        const removed = surface.slice(first, last + 1)
+        const sources = Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : []
+        if (removed.some((removedSeq) => !sources.includes(removedSeq))) {
+          throw new Error(`${type} at ${seq} sourceEventSeqs omit a shadowed surface node`)
+        }
+        if (protectedHead !== undefined && removed.includes(protectedHead)) {
+          if (type !== 'system/message' || removed.length !== 1) {
+            throw new Error(`${type} at ${seq} cannot shadow the protected system head`)
+          }
+          protectedHead = seq
+        }
+        if (type === 'tool/result') {
+          if (removed.length !== 1) throw new Error(`tool/result at ${seq} must rewrite exactly one current node`)
+          const original = events[removed[0]]
+          if (original?.type !== 'tool/result') throw new Error(`tool/result at ${seq} must target a current tool/result`)
+          const originalRest = { ...original.data, message: { ...original.data.message, content: null } }
+          const replacementRest = { ...data, message: { ...data.message, content: null } }
+          if (!isDeepStrictEqual(originalRest, replacementRest)) {
+            throw new Error(`tool/result at ${seq} replacement may change only content`)
+          }
+        }
+        surface.splice(first, removed.length, seq)
+      }
+    }
+    switch (type) {
+      case 'turn/start':
+        if (turn !== null || data.turn !== nextTurn) throw new Error(`turn/start at ${seq} does not open the expected turn`)
+        turn = nextTurn
+        nextStep = 1
+        tools.clear()
+        break
+      case 'turn/end':
+        if (turn === null || data.turn !== turn || step !== null) throw new Error(`turn/end at ${seq} does not match the open turn with no open step`)
+        if (tools.size !== 0) throw new Error(`turn/end at ${seq} leaves unresolved tool call ${tools.keys().next().value}`)
+        turn = null
+        nextTurn += 1
+        break
+      case 'step/start':
+        if (turn === null || data.turn !== turn || step !== null || data.step !== nextStep) throw new Error(`step/start at ${seq} does not match the open turn and next step`)
+        step = nextStep
+        break
+      case 'step/end':
+        if (turn === null || step === null || data.turn !== turn || data.step !== step) throw new Error(`step/end at ${seq} does not match the open turn and step`)
+        if (tools.size !== 0) throw new Error(`step/end at ${seq} leaves unresolved tool call ${tools.keys().next().value}`)
+        step = null
+        nextStep += 1
+        break
+      case 'assistant/message': {
+        if (turn === null || step === null || data.turn !== turn || data.step !== step) throw new Error(`assistant/message at ${seq} does not match an open turn and step`)
+        for (const block of data.message.content) {
+          if (block?.type !== 'tool-call') continue
+          if (tools.has(block.id)) throw new Error(`assistant/message at ${seq} repeats advertised tool call ${block.id}`)
+          tools.set(block.id, { name: block.name, arguments: block.arguments, started: false })
+        }
+        break
+      }
+      case 'tool/call': {
+        if (turn === null || step === null || data.turn !== turn || data.step !== step) throw new Error(`tool/call at ${seq} does not match an open turn and step`)
+        const pending = tools.get(data.callId)
+        if (!pending || pending.started || pending.name !== data.name || pending.arguments !== data.arguments) {
+          throw new Error(`tool/call at ${seq} does not match one advertised tool call`)
+        }
+        pending.started = true
+        break
+      }
+      case 'tool/result':
+        if (event.surfaceOp !== 'append') {
+          if (turn === null) throw new Error(`tool/result at ${seq} is outside an open turn`)
+          break
+        }
+        if (turn === null || step === null || data.turn !== turn || data.step !== step) throw new Error(`tool/result at ${seq} does not match an open turn and step`)
+        {
+          const pending = tools.get(data.message.toolCallId)
+          if (!pending) throw new Error(`tool/result at ${seq} has no advertised tool lifecycle`)
+          if (!pending.started) {
+            const message = data.message
+            const error = data.error ?? {}
+            const prefix = `interrupted-tool-result-${data.message.toolCallId}-`
+            const suffix = typeof message.id === 'string' ? message.id.slice(prefix.length) : ''
+            const block = Array.isArray(message.content) ? message.content[0] : undefined
+            const repaired = error.name === 'ToolNotStartedError'
+              && error.code === 'TOOL_NOT_STARTED'
+              && message.isError === true
+              && event.sourceEventSeqs === undefined
+              && typeof message.id === 'string'
+              && message.id.startsWith(prefix)
+              && /^(0|[1-9]\d*)$/.test(suffix)
+              && Number.isSafeInteger(Number(suffix))
+              && message.content.length === 1
+              && block?.type === 'text'
+              && block.text === 'The tool call was interrupted before the Harness recorded it as started. Retry it if it is still needed.'
+            if (!repaired) throw new Error(`tool/result at ${seq} is not started and not a TOOL_NOT_STARTED repair`)
+          }
+          tools.delete(data.message.toolCallId)
+        }
+        break
+      default:
+        break
+    }
+  }
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. planCheckpointReplay — plan validity (pure, no host)
@@ -413,6 +584,41 @@ test('e2e: REPEATED rollback to the same readpoint converges — no growth, no n
   assert.equal(keyOf(session.snapshotEvents()), keyAfterFirst, 'surface is stable across repeated rollbacks')
 })
 
+test('e2e: V4 legality across a mid-step cut with a pending tool call, then settling and extending', async () => {
+  const session = makeSession(buildV4Log(), 'v4-session')
+  const service = makeService(session)
+  assert.doesNotThrow(() => assertHostV4Relationships(session.snapshotEvents()), 'the base fixture is host-V4 legal')
+
+  // Diverge before the assistant tool-call, then roll back to a cut that ends
+  // immediately after that assistant message (no tool result yet).
+  let preview = service.previewContextAt(session.id, { versionId: 'v4-4', cutSeq: 4 })
+  await service.executeCheckpoint({ token: preview.token, sessionId: session.id, scope: 'context' })
+  assertHostV4Relationships(session.snapshotEvents())
+  assert.equal(keyOf(session.snapshotEvents()), keyOf(buildV4Log().slice(0, 5)))
+
+  preview = service.previewContextAt(session.id, { versionId: 'v4-5', cutSeq: 5 })
+  await service.executeCheckpoint({ token: preview.token, sessionId: session.id, scope: 'context' })
+  const events5 = session.snapshotEvents()
+  assertHostV4Relationships(events5)
+  assert.equal(keyOf(events5), keyOf(buildV4Log().slice(0, 6)))
+  assert.doesNotThrow(() => foldOf(events5), 'an incomplete tail with a pending tool call still folds')
+
+  // Settling the call must continue the already-open step/turn — never emit a
+  // step/start in the middle or leave an unresolved call before step/end.
+  preview = service.previewContextAt(session.id, { versionId: 'v4-7', cutSeq: 7 })
+  await service.executeCheckpoint({ token: preview.token, sessionId: session.id, scope: 'context' })
+  const events7 = session.snapshotEvents()
+  assertHostV4Relationships(events7)
+  assert.equal(keyOf(events7), keyOf(buildV4Log().slice(0, 8)))
+
+  // Extending to the end of the next turn replays into the same open turn.
+  preview = service.previewContextAt(session.id, { versionId: 'v4-15', cutSeq: 15 })
+  await service.executeCheckpoint({ token: preview.token, sessionId: session.id, scope: 'context' })
+  const events15 = session.snapshotEvents()
+  assertHostV4Relationships(events15)
+  assert.equal(keyOf(events15), keyOf(buildV4Log().slice(0, 16)))
+})
+
 test('e2e: rollback A → new message → rollback B (earlier) → rollback A again all converge', async () => {
   const session = makeSession()
   const service = makeService(session)
@@ -675,6 +881,35 @@ test('trueRestore: a frame-0 carrier is restorable (single-frame log regression)
   }
 })
 
+test('trueRestore: rewriting a legacy single-frame log emits a host-valid header-only frame 0', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'surgery-reframe-'))
+  try {
+    const events = surgeryEvents()
+    const file = join(dir, 'session.v4.jsonl.zstd')
+    writeFileSync(file, buildZstdLog(events))
+    const restore = createTrueRestore({
+      backupRoot: () => join(dir, 'backups'),
+      now: () => new Date('2026-01-01T00:00:00Z'),
+      lsof: () => ({ available: true, holders: [] }),
+    })
+    const outcome = await restore.restore({ file, carrierSeq: 9, dryRun: false })
+    assert.equal(outcome.ok, true)
+    const written = readFileSync(file)
+    const scan = scanZstdFrames(written)
+    assert.equal(scan.tornStart, null)
+    assert.ok(scan.frames.length >= 2, 'legacy single-frame log must be split into header frame + event frames')
+    const firstFrame = scan.frames[0]
+    const firstPlain = zstdDecompressSync(written.subarray(firstFrame.start, firstFrame.end)).toString('utf8')
+    assert.equal(firstPlain, `${JSON.stringify({ version: 4, id: 'surgery-test' })}\n`, 'frame 0 must be exactly the session header line')
+    const allLines = zstdDecompressSync(written).toString('utf8').split('\n').filter((line) => line.length > 0)
+    assert.equal(allLines.length, events.length + 1, 'no event line may be added or lost')
+    assert.equal(JSON.parse(allLines[10]).type, 'retrace/marker')
+    assert.equal(JSON.parse(allLines[10]).ignorable, true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('trueRestore: a carrier whose neutralization would break a later replace is refused (restore-would-corrupt)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'surgery-corrupt-'))
   try {
@@ -898,9 +1133,22 @@ test('stress: randomized append/rollback/marker fuzz keeps the log foldable and 
     state ^= state << 13; state ^= state >>> 17; state ^= state << 5
     return (state >>> 0) / 0x1_0000_0000
   }
-  const session = makeSession(buildLog(), 'fuzz-session')
+  const session = makeSession(buildV4Log(), 'fuzz-session')
   const service = makeService(session)
   const writer = makeWriter()
+  const tailState = (events) => {
+    let open = false
+    let openStep = false
+    let maxTurn = 0
+    for (const event of events) {
+      if (Number.isSafeInteger(event.data?.turn)) maxTurn = Math.max(maxTurn, event.data.turn)
+      if (event.type === 'turn/start') { open = true; openStep = false }
+      else if (event.type === 'turn/end') { open = false; openStep = false }
+      else if (event.type === 'step/start') openStep = true
+      else if (event.type === 'step/end') openStep = false
+    }
+    return { open, openStep, maxTurn }
+  }
   // The evolving set of legal cut points: every seq that is a surface node of
   // the ORIGINAL log stays valid forever (prefix cuts always fold).
   const ops = 60
@@ -909,25 +1157,28 @@ test('stress: randomized append/rollback/marker fuzz keeps the log foldable and 
     const roll = rand()
     if (roll < 0.4) {
       // Append a kernel-valid message row.
-      const turn = 3 + Math.floor(step / 10)
-      session.append('turn/start', { turn })
-      session.append('step/start', { turn, step: 1 })
-      session.append('user/message', {
-        role: 'user', id: nextMsgId('fz'), content: [{ type: 'text', text: `fuzz-${step}` }], source: { kind: 'user' },
-      }, { surfaceOp: 'append' })
-      session.append('step/end', { turn, step: 1 })
-      session.append('turn/end', { turn, reason: { kind: 'end_turn' } })
+      const tail = tailState(session.snapshotEvents())
+      if (!tail.open && !tail.openStep) {
+        const turn = tail.maxTurn + 1
+        session.append('turn/start', { turn })
+        session.append('step/start', { turn, step: 1 })
+        session.append('user/message', {
+          role: 'user', id: nextMsgId('fz'), content: [{ type: 'text', text: `fuzz-${step}` }], source: { kind: 'user' },
+        }, { surfaceOp: 'append' })
+        session.append('step/end', { turn, step: 1 })
+        session.append('turn/end', { turn, reason: { kind: 'end_turn' } })
+      }
     } else if (roll < 0.75) {
       // Roll back to a random original-log cut.
-      const cuts = [0, 4, 5, 7, 9, 13, 15]
+      const cuts = [0, 4, 5, 7, 9, 15]
       const cutSeq = cuts[Math.floor(rand() * cuts.length)]
-      const target = surfaceEntriesOf(buildLog().slice(0, cutSeq + 1), foldOf)
+      const target = surfaceEntriesOf(buildV4Log().slice(0, cutSeq + 1), foldOf)
       const preview = service.previewContextAt(session.id, { versionId: `fuzz-${step}`, cutSeq })
       const changed = preview.changed
       if (changed) {
         await service.executeCheckpoint({ token: preview.token, sessionId: session.id, scope: 'context' })
         rollbacks += 1
-        assert.equal(keyOf(session.snapshotEvents()), keyOf(buildLog().slice(0, cutSeq + 1)),
+        assert.equal(keyOf(session.snapshotEvents()), keyOf(buildV4Log().slice(0, cutSeq + 1)),
           `step ${step}: surface must equal the cut-${cutSeq} target after rollback`)
       } else {
         // Preview said no change: the live surface must already equal the target.
@@ -953,6 +1204,7 @@ test('stress: randomized append/rollback/marker fuzz keeps the log foldable and 
     // and monotonic, and the fold never throws.
     const events = session.snapshotEvents()
     assert.doesNotThrow(() => foldOf(events), `step ${step}: log must stay foldable`)
+    assert.doesNotThrow(() => assertHostV4Relationships(events), `step ${step}: log must stay host-V4 legal`)
     const seqs = events.map((event) => event.seq)
     assert.equal(new Set(seqs).size, seqs.length, `step ${step}: duplicate seqs`)
     for (let i = 1; i < seqs.length; i += 1) assert.ok(seqs[i] === seqs[i - 1] + 1, `step ${step}: seq gap at ${seqs[i]}`)
@@ -963,7 +1215,7 @@ test('stress: randomized append/rollback/marker fuzz keeps the log foldable and 
   if (preview.changed) {
     await service.executeCheckpoint({ token: preview.token, sessionId: session.id, scope: 'context' })
   }
-  assert.equal(keyOf(session.snapshotEvents()), keyOf(buildLog().slice(0, 10)), 'final surface === cut-9 target')
+  assert.equal(keyOf(session.snapshotEvents()), keyOf(buildV4Log().slice(0, 10)), 'final surface === cut-9 target')
   // And the whole fuzzed log passes the real contract pre-write validation.
   const events = session.snapshotEvents()
   await assert.doesNotReject(validateReplayBatch(session, events, [], { prewriterFactory: (input) => createPreWriter(input) }))
