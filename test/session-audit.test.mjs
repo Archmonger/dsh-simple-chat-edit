@@ -70,3 +70,82 @@ test('diffLines keeps identical content identical', () => {
   assert.equal(same.removed, 0)
   assert.equal(same.lines.length, 2)
 })
+
+test('fileHistory replays apply_patch using authoritative result diffs and ignores failed calls', () => {
+  const patchEvents = [
+    { seq: 8, type: 'tool/call', data: { callId: 'w', name: 'write', arguments: JSON.stringify({ file_path: '/tmp/b.txt', content: 'old' }) } },
+    {
+      seq: 10,
+      type: 'tool/call',
+      data: {
+        callId: 'ap',
+        name: 'apply_patch',
+        arguments: JSON.stringify({
+          input: [
+            '*** Begin Patch',
+            '*** Add File: /tmp/new.txt',
+            '+hello',
+            '+world',
+            '*** Update File: /tmp/b.txt',
+            '@@',
+            '-old',
+            '+new',
+            '*** Delete File: /tmp/del.txt',
+            '*** End Patch',
+          ].join('\n'),
+        }),
+      },
+    },
+    {
+      seq: 11,
+      type: 'tool/result',
+      data: {
+        message: { toolCallId: 'ap', content: [{ type: 'text', text: 'Success. Updated the following files:\nA /tmp/new.txt\nM /tmp/b.txt\nD /tmp/del.txt' }] },
+        meta: {
+          diffs: [
+            { path: '/tmp/new.txt', oldText: '', newText: 'hello\nworld' },
+            { path: '/tmp/b.txt', oldText: 'old', newText: 'new' },
+            { path: '/tmp/del.txt', oldText: 'gone', newText: '' },
+          ],
+        },
+      },
+    },
+    {
+      seq: 12,
+      type: 'tool/call',
+      data: { callId: 'bad', name: 'apply_patch', arguments: JSON.stringify({ input: '*** Begin Patch\n*** Add File: /tmp/bad.txt\n+x\n*** End Patch' }) },
+    },
+    {
+      seq: 13,
+      type: 'tool/result',
+      data: {
+        message: { toolCallId: 'bad', isError: true },
+        error: 'failed',
+        meta: { diffs: [{ path: '/tmp/bad.txt', oldText: '', newText: 'x' }] },
+      },
+    },
+    {
+      seq: 14,
+      type: 'tool/result',
+      data: { message: { toolCallId: 'read' }, meta: { path: '/tmp/read.txt', operation: 'read', diffs: [] } },
+    },
+  ]
+  const files = fileHistory(patchEvents)
+  assert.deepEqual(files.map((file) => file.path), ['/tmp/b.txt', '/tmp/del.txt', '/tmp/new.txt'])
+  assert.equal(files[0].versions.length, 2)
+  assert.equal(files[0].versions[0].kind, 'write')
+  assert.equal(files[0].versions[1].kind, 'edit')
+  assert.equal(files[0].versions[1].tool, 'apply_patch')
+  assert.equal(files[2].versions[0].kind, 'write')
+  assert.equal(files[2].versions[0].size, 'hello\nworld'.length)
+  const bDiff = diffFileVersions(patchEvents, '/tmp/b.txt', 8, 11)
+  assert.equal(bDiff.ok, true)
+  assert.equal(bDiff.from.size, 'old'.length)
+  assert.equal(bDiff.to.size, 'new'.length)
+  assert.equal(bDiff.added, 1)
+  assert.equal(bDiff.removed, 1)
+  assert.deepEqual(bDiff.lines.filter((line) => line.op !== 'same'), [
+    { op: 'del', text: 'old' },
+    { op: 'add', text: 'new' },
+  ])
+})

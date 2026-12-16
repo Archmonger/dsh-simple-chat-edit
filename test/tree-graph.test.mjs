@@ -139,36 +139,50 @@ test('layoutTreeGraph gives leaves horizontal slots and centers parents', () => 
   assert.ok(layout.bounds.hi - layout.bounds.lo >= 176, 'bounds must cover the widest card row')
 })
 
-test('buildTreeGraph links independent roots in conversation order (spine)', () => {
+test('buildTreeGraph leaves independent roots unlinked (real forest, no artificial spine)', () => {
   const { buildTreeGraph } = loadBundle()
   const { records, tree, digests } = fixture()
   const graph = buildTreeGraph({ records, tree, digests })
   const bySeq = new Map(graph.nodes.map((n) => [n.seq, n]))
-  // Order by time: s5(50) → s1(100) → s2(200) → s3(300).
-  // s5 is the trunk head (no predecessor); s1 is a root so it spines from s5.
-  assert.equal(bySeq.get(5).layoutParentId, null, 'first node is the trunk head')
+  // s5 and s1 are independent roots: neither may be chained to the other.
+  assert.equal(bySeq.get(5).layoutParentId, null)
+  assert.equal(bySeq.get(1).layoutParentId, null)
   assert.equal(bySeq.get(5).spineFrom, null)
-  assert.equal(bySeq.get(1).layoutParentId, 5, 'root s1 spines to predecessor s5')
-  assert.equal(bySeq.get(1).spineFrom, 's5')
-  // Nodes WITH a true parent keep the fork edge and skip the spine.
-  assert.equal(bySeq.get(2).spineFrom, null)
+  assert.equal(bySeq.get(1).spineFrom, null)
+  // Nodes WITH a true parent keep the fork edge.
   assert.equal(bySeq.get(2).layoutParentId, 1)
+  assert.equal(bySeq.get(2).spineFrom, null)
+  assert.equal(bySeq.get(3).layoutParentId, 2)
   assert.equal(bySeq.get(3).spineFrom, null)
 })
 
-test('layoutTreeGraph connects independent roots into a vertical trunk', () => {
+test('layoutTreeGraph lays independent roots side by side, not as a vertical trunk', () => {
   const { buildTreeGraph, layoutTreeGraph } = loadBundle()
   const { records, tree, digests } = fixture()
   const layout = layoutTreeGraph(buildTreeGraph({ records, tree, digests }).nodes)
-  // The spine chains s5→s1→s2→s3 vertically (single column, increasing depth).
+  // Two independent roots each start their own column at depth 0.
   assert.equal(layout.pos.get('s5').x, 0)
   assert.equal(layout.pos.get('s5').y, 0)
-  assert.equal(layout.pos.get('s1').y, 132)
-  assert.equal(layout.pos.get('s2').y, 264)
-  assert.equal(layout.pos.get('s3').y, 396)
+  assert.equal(layout.pos.get('s1').x, 206)
+  assert.equal(layout.pos.get('s1').y, 0)
+  assert.equal(layout.pos.get('s2').x, 206)
+  assert.equal(layout.pos.get('s2').y, 132)
+  assert.equal(layout.pos.get('s3').x, 206)
+  assert.equal(layout.pos.get('s3').y, 264)
   const edges = layout.edges.map((e) => `${e.from}>${e.to}${e.onPath ? '*' : ''}`).sort().join(',')
-  // parent fork edges (s1>s2, s2>s3, both on the newest chain) + spine s5>s1.
-  assert.equal(edges, 's1>s2*,s2>s3*,s5>s1')
+  assert.equal(edges, 's1>s2*,s2>s3*', 'no synthetic spine edge between independent roots')
+})
+
+test('buildTreeGraph excludes file-change/preimage records from the chat tree', () => {
+  const { buildTreeGraph } = loadBundle()
+  const records = [
+    { boundarySeq: 1, kind: 'edit', createdAt: 100 },
+    { boundarySeq: 2, kind: 'edit', createdAt: 200, preimage: true },
+    { boundarySeq: 3, kind: 'preimage', createdAt: 300 },
+    { boundarySeq: 4, kind: 'file', createdAt: 400 },
+  ]
+  const graph = buildTreeGraph({ records, tree: new Map(), digests: new Map() })
+  assert.equal(graph.nodes.map((n) => n.seq).join(','), '1')
 })
 
 test('layoutTreeGraph survives a parent cycle without hanging', () => {

@@ -6,6 +6,14 @@ condensed to what a user of the plugin can observe.
 
 ---
 
+## [0.6.1] — 2026-12-16 · 修复编辑历史：被静默吞掉的节点、丢文本、假线性树与文件窗口
+
+- **旧版 quiet 摘要不再丢节点**：`runSummary` 不再写只有 `quiet: true` 而无 `what` 的记录；读取时自动补全旧摘要的 `what`、`kind`、`versionId`、`createdAt` 与完整 `discardedSeqs`，无需迁移
+- **跨被遮蔽的重发找回编辑后文本**：新增续接索引，即使编辑的重发节点随后又被下一次编辑遮蔽，编辑历史仍显示该节点实际写入的新文本；`boundaryFullText` 同时返回 `newText`、`continuationSeq` 与 `newRole`
+- **恢复真实分支**：`boundaryTreeOf` 在父节点判定时同时检查边界 seq 与其续接 seq；移除客户端把独立根按时间串成一条主干的假脊，独立编辑现在并排显示为真正的森林
+- **文件变更不混入聊天树**：预镜像/文件检查点继续保留在底部统一恢复列表，但不再作为会话树节点；`apply_patch` 写入/删除可从结果 diff 识别，失败的调用与只读结果的 `meta.path` 不再污染版本记录，隐藏宿主替换不再清空文件窗口或挤掉可见版本
+- **审计文件历史**：补齐 `apply_patch` 重放与权威结果 diff 解析，忽略失败调用
+
 ## [0.4.189] — 2026-12-10 · 首发检查：准入收紧到 `>=0.2.2-rc.2`，README 收录授权
 
 - `engines.dsh` 收紧为 `>=0.2.2-rc.2 <0.3.0-0`：0.1.7-rc.2 一代没有 `auth` 准入控制，插件的 HTTP 路由在那里只剩 loopback 校验（CSRF 面），因此不再准入；`dsh.compatibility.dsh` 与 `dshDesktopPatch.target.host` 同步为同一范围
