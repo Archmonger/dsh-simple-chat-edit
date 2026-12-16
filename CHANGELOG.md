@@ -6,6 +6,14 @@ condensed to what a user of the plugin can observe.
 
 ---
 
+## [0.6.3] — 2026-12-16 · 适配 DSH 0.3.x 宿主线
+
+- **准入范围放宽到 0.3.x**：`engines.dsh`、`dsh.compatibility.dsh`、`dshDesktopPatch.target.host` 与全部 `@deepseek-ai/*` peer 范围统一放宽为 `>=0.2.2-rc.2 <0.4.0-0`（`dsh-session-store` 因 npm 只发布预发布版，采用 `>=0.2.2-0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0` 双段范围）；React peer 允许 19.x（0.3.x 宿主运行 React 19）
+- **日志契约依赖升级**：`dsh-log-contract` 升至 `^0.3.52`，按宿主世代自动解析内核 `foldSurface`（旧 `dsh-session` 入口或新 `dsh-session-store` 入口）；doctor 扫描对缺失/错链依赖降级为「未启用」而不再整体报错
+- **冷会话标题清理在 0.3.x 恢复**：`ctx.sessions.store` 接缝已移除，改走宿主公开原语（`sessionData.open` + `sessions.prepare(..., {mode:'restore'})` → `enter` → 官方 rename → `flush` → `detach`，并在 `detach` 前 `close` 释放写占用）；0.2.x 旧路径原样保留
+- **检查点恢复的文件删除在 0.3.x 恢复**：`fs.withLock`/`fs.checkedTarget` 后端内部接缝已移除或转私有，改走公开 `fs.deleteFile(target, undefined, undefined, policy)` 原语——目标锁、沙箱复核与「仅常规文件」检查由宿主内建，删除不再整体报告「不可用」
+- **子代理中断鉴权自守**：0.3.x 移除了 `subagents.interrupt` 的 `parentSessionId` 校验，插件改为自行核验子会话 `header.parentSession` 属于本会话后才放行；载荷仍携带 `parentSessionId` 以兼容 ≤0.2.x 宿主
+
 ## [0.6.2] — 2026-12-16 · 修复编辑树归属与聊天中注入占位文本
 
 - **编辑现在挂在来源节点下**：`boundaryTreeOf` 改为按来源续接事件判定父节点（`parent(B)` = 最近一个较早的边界，其续接 seq 等于 B 的来源目标 seq；`targetSeq`/`continuationSeq` 随摘要与派生日志持久化）。连续编辑不再每次新建根节点，旧的“包含关系”规则也不会把新编辑反向挂到旧节点上；同一条消息被多次编辑时互为兄弟节点
