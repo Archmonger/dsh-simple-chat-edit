@@ -37,7 +37,7 @@ const markerEvent = (seq, id, start, end, shadowed) => ({
   data: {
     role: 'user',
     id,
-    content: [{ type: 'text', text: '(deleted)' }],
+    content: [],
     source: { kind: 'model', provider: 'test', model: 'test' },
   },
 })
@@ -157,9 +157,34 @@ test('derive + tree: shadowed continuation restores the real branch edge', () =>
   assert.ok(child.discardedSeqs.includes(8769), 'derived records keep the full removed set')
   assert.ok(parent.discardedSeqs.includes(8796))
   const forest = boundaryTreeOf(records)
-  assert.equal(forest.tree['8791'].parent, 8831, '8831 discarded 8791 continuation 8796 => parent')
-  assert.equal(forest.tree['8831'].parent, null)
+  assert.equal(forest.tree['8791'].parent, null, 'first edit is a branch root')
+  assert.equal(forest.tree['8831'].parent, 8791, '8831 edited 8791 continuation 8796 => child of 8791')
   assert.equal(forest.maxDepth, 1)
+})
+
+test('REGRESSION user-edit: editing a resend adds a child node, never a new root', () => {
+  // Extend the fixture with another edit of 8831's resend (8836): the new
+  // boundary must attach under 8831, forming a true edit chain 8791→8831→…
+  const events = fixtureEvents()
+  events.push(markerEvent(8840, 'retrace-edit-c', 8836, 8836, [8836]))
+  events.push(resendEvent(8841, 'third replacement', 'retrace-resend-c'))
+  events.sort((a, b) => a.seq - b.seq)
+  const bySeq = new Map(events.map((event) => [event.seq, event]))
+  const versions = [8791, 8831, 8840].map((seq) => ({ boundarySeq: seq, versionId: `v${seq}`, kind: 'edit', createdAt: T0 + seq }))
+  const continuations = buildContinuationIndex(events)
+  const records = deriveBoundaryRecords({
+    versions,
+    eventAt: (seq) => bySeq.get(seq),
+    continuationAt: (seq) => continuations.get(seq) ?? null,
+  })
+  const forest = boundaryTreeOf(records)
+  assert.equal(forest.tree['8791'].parent, null)
+  assert.equal(forest.tree['8831'].parent, 8791)
+  assert.equal(forest.tree['8840'].parent, 8831)
+  assert.deepEqual(forest.tree['8791'].children, [8831])
+  assert.deepEqual(forest.tree['8831'].children, [8840])
+  assert.equal(forest.tree['8840'].children.length, 0)
+  assert.equal(forest.maxDepth, 2)
 })
 
 test('old quiet stored records are normalized with content, metadata, and full tree sets', () => {
@@ -206,8 +231,8 @@ test('old quiet stored records are normalized with content, metadata, and full t
   assert.deepEqual(bySeq.get(8791).discardedSeqs, [8769, 8770, 8787])
   const forest = boundaryTreeOf(view.records)
   assert.equal(forest.nodes, 4)
-  assert.equal(forest.tree['8791'].parent, 8831)
-  assert.equal(forest.tree['8831'].parent, null)
+  assert.equal(forest.tree['8791'].parent, null)
+  assert.equal(forest.tree['8831'].parent, 8791)
   assert.equal(forest.tree['1003'].parent, null)
   assert.equal(forest.tree['1166'].parent, null)
 

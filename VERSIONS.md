@@ -11,6 +11,7 @@ English: released versions (resolvable from npm) and unpublished entries.
 
 | 版本 | 发布日期（UTC+8） | 状态 | 说明 |
 |---|---|---|---|
+| 0.6.2 | 2026-12-16 | 已登记发布 | 编辑节点改按来源续接挂到父节点；所有标记载体改写空内容，停止向聊天注入占位文本 |
 | 0.6.1 | 2026-12-16 | 已登记发布 | 编辑历史节点/文本/分支修复；`apply_patch` 与失败结果过滤；移除伪造会话主干；补充回归测试 |
 | 0.4.189 | — | 未发 | 首发检查：`engines.dsh` 收紧为 `>=0.2.2-rc.2 <0.3.0-0`（0.1.7 一代无 `auth` 准入控制）；README 增加 DSH Plugin 收录授权；`.gitignore` 加 `*.tgz` |
 | 0.4.188 | — | 未发 | 两条路由显式 `auth: 'required'`（宿主默认即 required，显式化防默认值变化）；新增 `engines.dsh`（与 `dsh.compatibility.dsh` 同范围），宿主准入不再依赖 peer 回退 |
