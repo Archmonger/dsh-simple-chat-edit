@@ -809,21 +809,45 @@ test('e2e: kernel rejects a malformed replay row ⇒ zero writes (fail-closed mi
 // 4. boundaryTreeOf — strict-DAG stability under crafted artifacts
 // ─────────────────────────────────────────────────────────────────────────────
 
-test('tree: normal nesting derives the containment forest', () => {
+test('tree: origin continuation attaches each edit under the boundary that produced its target', () => {
   const result = boundaryTreeOf([
-    { boundarySeq: 100, discardedSeqs: [50, 99] },
-    { boundarySeq: 50, discardedSeqs: [20, 49] },
-    { boundarySeq: 20, discardedSeqs: [] },
+    { boundarySeq: 100, discardedSeqs: [60, 99], targetSeq: 60 },
+    { boundarySeq: 50, discardedSeqs: [25, 49], targetSeq: 25, continuationSeq: 60 },
+    { boundarySeq: 20, discardedSeqs: [5], targetSeq: 5, continuationSeq: 25 },
   ])
   assert.equal(result.nodes, 3)
-  // The compaction at 100 swallowed boundary 50 ⇒ 100 is 50's parent
-  // (causality: a parent is always LATER than its child).
-  assert.equal(result.tree['50'].parent, 100, 'boundary 50 was discarded by boundary 100')
-  assert.equal(result.tree['20'].parent, 50)
-  assert.equal(result.tree['100'].parent, null, 'nothing swallowed boundary 100 ⇒ root')
-  assert.deepEqual(result.tree['100'].children, [50])
-  assert.deepEqual(result.tree['50'].children, [20])
+  // 20 produced continuation 25; 50 edited 25; 50 produced 60; 100 edited 60.
+  assert.equal(result.tree['50'].parent, 20, 'edit 50 originated from the resend created by 20')
+  assert.equal(result.tree['100'].parent, 50)
+  assert.equal(result.tree['20'].parent, null)
+  assert.deepEqual(result.tree['20'].children, [50])
+  assert.deepEqual(result.tree['50'].children, [100])
   assert.equal(result.maxDepth, 2)
+})
+
+test('tree REGRESSION: editing a resend attaches as child, never as a new root', () => {
+  // User report: clicking Edit on a user message created a new root each time.
+  // Edit 8791 produced resend 8796; edit 8831 replaced 8796 (its discarded set
+  // contains 8796, NOT 8791's marker). It must be 8791's CHILD.
+  const result = boundaryTreeOf([
+    { boundarySeq: 8791, discardedSeqs: [8769, 8770], targetSeq: 8769, continuationSeq: 8796 },
+    { boundarySeq: 8831, discardedSeqs: [8796], targetSeq: 8796, continuationSeq: 8836 },
+  ])
+  assert.equal(result.tree['8791'].parent, null, 'first edit is the branch root')
+  assert.equal(result.tree['8831'].parent, 8791, 'second edit attaches under the node it originated from')
+  assert.deepEqual(result.tree['8791'].children, [8831])
+  assert.equal(result.maxDepth, 1)
+})
+
+test('tree: stale containment alone never invents a reverse parent or cycle', () => {
+  const result = boundaryTreeOf([
+    { boundarySeq: 50, discardedSeqs: [20, 49], targetSeq: 20, continuationSeq: 25 },
+    { boundarySeq: 20, discardedSeqs: [5], targetSeq: 5, continuationSeq: 20 },
+  ])
+  // 50 edited continuation 25 created by 20 ⇒ 50 is the CHILD of 20.
+  assert.equal(result.tree['50'].parent, 20)
+  assert.equal(result.tree['20'].parent, null, 'containment (20 inside 50\'s removed set) must not reverse the edge')
+  assert.ok(result.maxDepth <= 1)
 })
 
 test('tree: a record discarding its OWN seq cannot create a self-cycle', () => {
@@ -831,20 +855,18 @@ test('tree: a record discarding its OWN seq cannot create a self-cycle', () => {
     { boundarySeq: 42, discardedSeqs: [42, 7] },
     { boundarySeq: 7, discardedSeqs: [] },
   ])
-  // Causality rule: parent.seq > child.seq ⇒ 42 cannot be its own parent.
   assert.equal(result.tree['42'].parent, null)
-  assert.equal(result.tree['7'].parent, 42)
+  assert.equal(result.tree['7'].parent, null)
 })
 
-test('tree: mutual discards (A discards B, B discards A) stay acyclic', () => {
+test('tree: mutual discards without continuation provenance stay acyclic roots', () => {
   const result = boundaryTreeOf([
     { boundarySeq: 10, discardedSeqs: [20] },
     { boundarySeq: 20, discardedSeqs: [10] },
   ])
-  assert.equal(result.tree['10'].parent, 20, 'only the later boundary can be the parent')
+  assert.equal(result.tree['10'].parent, null)
   assert.equal(result.tree['20'].parent, null)
-  // Depth walk terminates.
-  assert.ok(result.maxDepth <= 1)
+  assert.equal(result.maxDepth, 0)
 })
 
 test('tree: duplicate boundarySeq records — latest wins', () => {
@@ -858,20 +880,30 @@ test('tree: duplicate boundarySeq records — latest wins', () => {
 
 test('tree: slimmed discardedSeqs + discardedCount yield a byte-identical tree to the full form', () => {
   const full = [
-    { boundarySeq: 200, discardedSeqs: [10, 50, 100, 150] },
-    { boundarySeq: 100, discardedSeqs: [10, 50] },
-    { boundarySeq: 50, discardedSeqs: [10] },
-    { boundarySeq: 10, discardedSeqs: [] },
+    { boundarySeq: 10, discardedSeqs: [1], targetSeq: 1, continuationSeq: 15 },
+    { boundarySeq: 50, discardedSeqs: [15, 25], targetSeq: 15, continuationSeq: 60 },
+    { boundarySeq: 100, discardedSeqs: [60, 75], targetSeq: 60, continuationSeq: 150 },
+    { boundarySeq: 200, discardedSeqs: [150, 175], targetSeq: 150 },
   ]
   const allBoundarySeqs = new Set(full.map((record) => record.boundarySeq))
   const slim = full.map((record) => ({
     boundarySeq: record.boundarySeq,
     discardedSeqs: record.discardedSeqs.filter((seq) => allBoundarySeqs.has(seq)),
     discardedCount: record.discardedSeqs.length,
+    targetSeq: record.targetSeq,
+    continuationSeq: record.continuationSeq,
   }))
   const fullTree = boundaryTreeOf(full)
   const slimTree = boundaryTreeOf(slim)
   assert.deepEqual(slimTree, fullTree, 'slimmed storage must not change the derived tree')
+})
+
+test('tree: legacy slimmed record without targetSeq stays a root instead of attaching to a wrong origin', () => {
+  const result = boundaryTreeOf([
+    { boundarySeq: 10, discardedSeqs: [1], targetSeq: 1, continuationSeq: 15 },
+    { boundarySeq: 50, discardedSeqs: [15], discardedCount: 2, continuationSeq: 60 },
+  ])
+  assert.equal(result.tree['50'].parent, null, 'an incomplete discarded list cannot prove its origin')
 })
 
 test('tree: garbage records (non-integer/negative seqs, missing arrays) are dropped without throwing', () => {
@@ -1114,6 +1146,28 @@ test('writer: auto-triggered folds are hard-disabled with zero writes (autofold-
     (error) => error?.code === 'autofold-hard-disabled',
   )
   assert.equal(session.seq, seqBefore, 'zero writes on the autofold refusal')
+})
+
+test('REGRESSION transparent markers: edit/delete/rollback carriers inject no text', async () => {
+  const { UNHIDE_TRACE_TEXT } = await import('../lib/host-core.js')
+  assert.equal(UNHIDE_TRACE_TEXT, '', 'unhide copy must not carry injected text either')
+  for (const op of ['edit', 'delete', 'restore', 'recall']) {
+    const session = makeSession(buildV4Log())
+    const writer = makeWriter()
+    const carrier = await writer.writeMarker(
+      session,
+      { start: 12, end: 12, shadowedSeqs: [12] },
+      { op, targetSeq: 12, originalText: 'secret old text' },
+    )
+    assert.equal(carrier.data.content.length, 0, `${op}: carrier content must be empty (no injected text)`)
+    assert.deepEqual(carrier.data.content, [], `${op}: carrier content array is exactly []`)
+    assert.equal(carrier.data.source.kind, 'model', `${op}: carrier stays a non-user round source`)
+    const raw = JSON.stringify(carrier)
+    assert.ok(!raw.includes('此处内容已被删除'), `${op}: historical placeholder must never be written`)
+    assert.ok(!raw.includes('恢复视图'), `${op}: no UI hint text may be injected`)
+    assert.ok(!raw.includes('secret old text'), `${op}: replaced original stays out of the carrier`)
+    assert.doesNotThrow(() => assertHostV4Relationships(session.snapshotEvents()), `${op}: empty-content carrier stays V4 legal`)
+  }
 })
 
 test('marker guard: stale pair validation reports the retryable marker-pair-race code', async () => {
@@ -1399,30 +1453,33 @@ test('carrier helpers: v3 and v0 replace shapes are carriers; appends and junk a
 // ─────────────────────────────────────────────────────────────────────────────
 
 test('stress: a 10,000-deep boundary chain derives depth without stack overflow', () => {
-  // Each boundary discards exactly its predecessor ⇒ a maximal 10,000-deep
-  // chain with cheap per-node sets. The old recursive depthOf would RangeError
-  // here; the iterative pass must not.
+  // Each boundary's continuation is edited by the next boundary ⇒ a maximal
+  // 10,000-deep origin chain. The old recursive depthOf would RangeError here;
+  // the iterative pass must not.
   const records = []
   for (let seq = 1; seq <= 10_000; seq += 1) {
-    records.push({ boundarySeq: seq * 10, discardedSeqs: seq > 1 ? [(seq - 1) * 10] : [] })
+    const targetSeq = seq === 1 ? null : (seq - 1) * 10 + 1
+    records.push({
+      boundarySeq: seq * 10,
+      discardedSeqs: targetSeq === null ? [] : [targetSeq],
+      ...(targetSeq === null ? {} : { targetSeq }),
+      continuationSeq: seq * 10 + 1,
+    })
   }
   const result = boundaryTreeOf(records)
   assert.equal(result.nodes, 10_000)
   assert.equal(result.maxDepth, 9_999, 'the chain resolves to full depth')
-  // Spot-check the chain: each node's parent is the next-later boundary;
-  // the highest boundary is the root.
-  assert.equal(result.tree['10'].parent, 20)
-  assert.equal(result.tree['99990'].parent, 100000)
-  assert.equal(result.tree['100000'].parent, null)
+  assert.equal(result.tree['10'].parent, null)
+  assert.equal(result.tree['20'].parent, 10)
+  assert.equal(result.tree['99990'].parent, 99980)
+  assert.equal(result.tree['100000'].parent, 99990)
 })
 
 test('stress: one root with 20,000 children resolves depth without spread blowup', () => {
-  const records = [{ boundarySeq: 1_000_000, discardedSeqs: [] }]
-  for (let seq = 1; seq <= 20_000; seq += 1) {
-    records.push({ boundarySeq: seq, discardedSeqs: [] })
+  const records = [{ boundarySeq: 1, discardedSeqs: [], continuationSeq: 1 }]
+  for (let seq = 2; seq <= 20_001; seq += 1) {
+    records.push({ boundarySeq: seq, discardedSeqs: [], targetSeq: 1 })
   }
-  // The root discards every leaf.
-  records[0].discardedSeqs = records.slice(1).map((record) => record.boundarySeq)
   const result = boundaryTreeOf(records)
   assert.equal(result.nodes, 20_001)
   assert.equal(result.maxDepth, 1)
