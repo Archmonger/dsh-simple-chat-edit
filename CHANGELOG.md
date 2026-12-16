@@ -6,7 +6,7 @@ condensed to what a user of the plugin can observe.
 
 ---
 
-## [Unreleased] — 修复编辑树归属与聊天中注入占位文本
+## [0.6.2] — 2026-12-16 · 修复编辑树归属与聊天中注入占位文本
 
 - **编辑现在挂在来源节点下**：`boundaryTreeOf` 改为按来源续接事件判定父节点（`parent(B)` = 最近一个较早的边界，其续接 seq 等于 B 的来源目标 seq；`targetSeq`/`continuationSeq` 随摘要与派生日志持久化）。连续编辑不再每次新建根节点，旧的“包含关系”规则也不会把新编辑反向挂到旧节点上；同一条消息被多次编辑时互为兄弟节点
 - **编辑/删除/回滚不再向聊天注入任何文本**：所有新的 `user/message` 标记载体（edit、delete、regenerate、recall、rollback、unhide）使用空内容 `content: []`，不再写入“此处内容已被删除，可在恢复视图中查看”等占位文本，模型请求前缀与提示词缓存保持稳定；旧日志中的历史占位文本仅在读取侧继续被识别与隐藏，不影响新写入

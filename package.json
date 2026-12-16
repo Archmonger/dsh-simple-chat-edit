@@ -1,7 +1,7 @@
 {
   "name": "dsh-simple-chat-edit",
   "description": "Simple chat edit — edit any message in place (pencil + version ring), delete a message, edit a reply, with write-safe in-conversation versioning for DeepSeek Harness",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "packageManager": "pnpm@11.7.0",
   "type": "module",
   "main": "lib/index.js",

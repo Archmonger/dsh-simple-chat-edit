@@ -75,7 +75,7 @@ The same result with plain file edits and `pnpm` — exactly the steps `dsh plug
     ```json
     {
         "dependencies": {
-            "dsh-simple-chat-edit": "^0.6.1"
+            "dsh-simple-chat-edit": "^0.6.2"
         },
         "dsh": {
             "profile": {
