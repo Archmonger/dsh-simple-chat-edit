@@ -6,6 +6,11 @@ condensed to what a user of the plugin can observe.
 
 ---
 
+## [0.6.4] — 2026-12-24 · 适配 DSH 0.4.x 宿主线
+
+- **准入范围放宽到 0.4.x**：`engines.dsh`、`dsh.compatibility.dsh`、`dshDesktopPatch.target.host` 放宽为 `>=0.2.2-rc.2 <0.5.0-0`；8 个 `@deepseek-ai/dsh-*` peer 追加 `>=0.4.0-0 <0.5.0-0` 分支（`dsh-session-store` 为 `>=0.2.2-0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0 || >=0.4.0-0 <0.5.0-0` 三段范围），`0.4.0-alpha.1` 及后续 0.4.x 均可被宿主准入
+- **0.4.x 宿主兼容性已核验**：对照 0.3.0-rc.4 → 0.4.0-alpha.1（及 HEAD）逐项检查宿主与客户端接口——`ctx.sessions` / `sessionData` / `agents` / `llm` / `tokenMeter` / `subagents` / `jobs` / `fs` / `sandboxPolicy` / `webServer` / `sessionProjections` / `sessionQuery` / `sessionTitle` / `storageDomain`、会话事件与日志格式（`session.v4.jsonl.zstd`）、`session/event`、`compaction/*` 事件、Web 路由与客户端插槽 / 事件注册 / 本地化 API 均保持不变或仅新增可选字段；cordis 4.2 的关联服务名冒号化与 `job-registry-detach` 不影响本插件。`lib/` 与客户端 bundle 无需改动
+
 ## [0.6.3] — 2026-12-16 · 适配 DSH 0.3.x 宿主线
 
 - **准入范围放宽到 0.3.x**：`engines.dsh`、`dsh.compatibility.dsh`、`dshDesktopPatch.target.host` 与全部 `@deepseek-ai/*` peer 范围统一放宽为 `>=0.2.2-rc.2 <0.4.0-0`（`dsh-session-store` 因 npm 只发布预发布版，采用 `>=0.2.2-0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0` 双段范围）；React peer 允许 19.x（0.3.x 宿主运行 React 19）

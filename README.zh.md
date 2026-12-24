@@ -54,6 +54,8 @@ dsh plugin --profile desktop add dsh-simple-chat-edit    # DSH Desktop
 
 ## 📦 安装
 
+> **DSH 版本要求：** `>=0.2.2-rc.2 <0.5.0-0`——支持 0.2.2 至 0.4.x 宿主线（0.4 已针对 `0.4.0-alpha.1` 验证），并需 `dsh-log-contract` `^0.3.52` 与 Node `>=20`。
+
 ### 1. Profile bundle（推荐）
 
 包内声明了 `dsh.bundle` manifest，因此走官方插件路径安装进任意 profile：
@@ -75,7 +77,7 @@ dsh plugin --profile <name> add dsh-simple-chat-edit
     ```json
     {
         "dependencies": {
-            "dsh-simple-chat-edit": "^0.4.179"
+            "dsh-simple-chat-edit": "^0.6.4"
         },
         "dsh": {
             "profile": {

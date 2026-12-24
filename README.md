@@ -54,6 +54,8 @@ dsh plugin --profile desktop add dsh-simple-chat-edit    # DSH Desktop
 
 ## 📦 Installation
 
+> **DSH version requirement:** `>=0.2.2-rc.2 <0.5.0-0` — the 0.2.2 through 0.4.x host lines (0.4 is verified against `0.4.0-alpha.1`), with `dsh-log-contract` `^0.3.52` and Node `>=20`.
+
 ### 1. Profile bundle (recommended)
 
 The package declares a `dsh.bundle` manifest, so it installs through the official plugin path into any profile:
@@ -75,7 +77,7 @@ The same result with plain file edits and `pnpm` — exactly the steps `dsh plug
     ```json
     {
         "dependencies": {
-            "dsh-simple-chat-edit": "^0.6.2"
+            "dsh-simple-chat-edit": "^0.6.4"
         },
         "dsh": {
             "profile": {
