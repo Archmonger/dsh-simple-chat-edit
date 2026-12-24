@@ -6,6 +6,10 @@ condensed to what a user of the plugin can observe.
 
 ---
 
+## [0.6.5] — 2026-12-24 · 修复 DSH 0.4 宿主的 cordis peer 范围
+
+- **cordis peer 接受 0.4.x 宿主所用的预发布版**：`@deepseek-ai/cordis` 从 `^4.0.0` 扩展为 `^4.0.0 || ^4.2.2-alpha.3`。DSH 0.4.0-alpha.1 使用 `@deepseek-ai/cordis@4.2.2-alpha.3`，旧范围的 semver 规则不匹配预发布版本，独立 `npm install` 会因为 peer 解析冲突失败（`dsh plugin` 的 pnpm 安装仅告警，但已发布产物无法通过安装校验）；其余准入范围与 0.6.4 相同
+
 ## [0.6.4] — 2026-12-24 · 适配 DSH 0.4.x 宿主线
 
 - **准入范围放宽到 0.4.x**：`engines.dsh`、`dsh.compatibility.dsh`、`dshDesktopPatch.target.host` 放宽为 `>=0.2.2-rc.2 <0.5.0-0`；8 个 `@deepseek-ai/dsh-*` peer 追加 `>=0.4.0-0 <0.5.0-0` 分支（`dsh-session-store` 为 `>=0.2.2-0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0 || >=0.4.0-0 <0.5.0-0` 三段范围），`0.4.0-alpha.1` 及后续 0.4.x 均可被宿主准入
