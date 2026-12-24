@@ -77,7 +77,7 @@ dsh plugin --profile <name> add dsh-simple-chat-edit
     ```json
     {
         "dependencies": {
-            "dsh-simple-chat-edit": "^0.6.4"
+            "dsh-simple-chat-edit": "^0.6.5"
         },
         "dsh": {
             "profile": {
